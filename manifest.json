@@ -1,0 +1,9 @@
+{
+  "id": "html-reader",
+  "name": "HTML Reader",
+  "version": "1.0.0",
+  "minAppVersion": "1.16.2",
+  "description": "閱讀 vault 裡的 HTML 檔案：用分頁開啟或嵌入筆記、記住讀到哪裡、用螢光筆標記重點。",
+  "author": "local",
+  "isDesktopOnly": false
+}

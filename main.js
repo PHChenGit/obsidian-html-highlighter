@@ -27,6 +27,7 @@ const {
   FileView,
   FuzzySuggestModal,
   Keymap,
+  Notice,
   Plugin,
   Scope,
   debounce,
@@ -47,6 +48,7 @@ const CLICK_TOLERANCE_PX = 4;
 
 const POSITIONS_KEY = 'html-reader-positions';
 const LEGACY_POSITIONS_KEY = 'html-scroll-memory';
+const SIDECAR_SUFFIX = '.highlights.json';
 const BLOCK_SELECTOR = 'h1, h2, h3, h4, h5, h6, p, pre, table, figure';
 
 const SAVE_DELAY_MS = 300;
@@ -330,6 +332,16 @@ function resolveVaultFile(app, sourceFile, url) {
 
 /* ---------- 儲存 ---------- */
 
+/** 標記檔放在文章旁邊：`文章.html` 的標記存在 `文章.html.highlights.json`。 */
+const sidecarPath = (path) => path + SIDECAR_SUFFIX;
+
+/** 標記檔所屬的文章路徑。不是標記檔時回傳 null。 */
+function documentPath(path) {
+  if (!path.endsWith(SIDECAR_SUFFIX)) return null;
+  const owner = path.slice(0, -SIDECAR_SUFFIX.length);
+  return EXTENSIONS.some((extension) => owner.toLowerCase().endsWith(`.${extension}`)) ? owner : null;
+}
+
 function isHighlight(value) {
   return (
     COLORS.includes(value?.color) &&
@@ -339,40 +351,144 @@ function isHighlight(value) {
   );
 }
 
-/** @returns {Record<string, Highlight[]>} */
-function parseHighlightData(data) {
-  // 檔案不存在時 loadData() 給 null；內容不是合法 JSON 時給 undefined，要當成錯誤。
-  if (data === null) return {};
-  const isValid =
-    data?.version === 1 &&
-    Object.values(data.highlights ?? { missing: null }).every((list) => Array.isArray(list) && list.every(isHighlight));
-  // 當成空的繼續執行，下次儲存就會蓋掉原本的標記，所以直接停止載入。
-  if (!isValid) throw new Error('HTML Reader：data.json 的格式不正確。為了保留裡面的標記，外掛停止載入。');
-  return data.highlights;
+/** 一筆標記一行，git 的差異與合併就以一筆標記為單位。 */
+function serializeHighlights(highlights) {
+  const lines = highlights.map((highlight) => `    ${JSON.stringify(highlight)}`);
+  return `{\n  "version": 1,\n  "highlights": [\n${lines.join(',\n')}\n  ]\n}\n`;
 }
 
-/** 所有檔案的標記，存在外掛資料夾的 data.json。某個檔案的標記改變時發出 change 事件。 */
+/** @returns {Highlight[]} 依 start 排序。內容不是標記檔時丟出錯誤。 */
+function parseHighlights(text) {
+  const data = JSON.parse(text);
+  const isValid = data?.version === 1 && Array.isArray(data.highlights) && data.highlights.every(isHighlight);
+  if (!isValid) throw new Error('不是 HTML Reader 的標記檔');
+  return data.highlights.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * 所有文章的標記。每篇文章的標記存在它旁邊的標記檔，所以由 vault 的 git 追蹤，
+ * 文章被 .gitignore 排除時，標記檔也一起被排除。某篇文章的標記改變時發出 change 事件。
+ */
 class HighlightStore extends Events {
   constructor(plugin) {
     super();
     this.plugin = plugin;
-    /** @type {Record<string, Highlight[]>} 檔案路徑 -> 依 start 排序的標記 */
+    this.vault = plugin.app.vault;
+    /** @type {Record<string, Highlight[]>} 文章路徑 -> 依 start 排序的標記 */
     this.byPath = {};
-    this.requestSave = debounce(
-      () => plugin.saveData({ version: 1, highlights: this.byPath }),
-      SAVE_DELAY_MS,
-    );
+    /** @type {Map<string, string>} 文章路徑 -> 標記檔在磁碟上的內容。檔案事件的內容和它相同，就是自己寫入造成的。 */
+    this.onDisk = new Map();
+    /** @type {Set<string>} 標記改了、還沒寫入的文章 */
+    this.unsaved = new Set();
+    /** @type {Set<string>} 標記檔讀不懂的文章。修好之前不寫入，否則會蓋掉裡面的標記。 */
+    this.unreadable = new Set();
+    /** @type {Map<string, number>} 文章路徑 -> 最近一次讀取的編號，較早的讀取比較晚回來時捨棄 */
+    this.reads = new Map();
+    this.saving = Promise.resolve();
+    this.requestSave = debounce(() => this.save(), SAVE_DELAY_MS);
   }
 
+  /** 讀進 vault 裡所有的標記檔，之後跟著檔案的變動更新。vault 的檔案清單準備好之後才能呼叫。 */
   async load() {
-    const previousPaths = Object.keys(this.byPath);
-    this.byPath = parseHighlightData(await this.plugin.loadData());
-    for (const path of new Set([...previousPaths, ...Object.keys(this.byPath)])) this.trigger('change', path);
+    const { plugin, vault } = this;
+    for (const name of ['create', 'modify', 'delete']) {
+      plugin.registerEvent(vault.on(name, (file) => this.refresh(file.path)));
+    }
+    plugin.registerEvent(
+      vault.on('rename', (file, oldPath) => {
+        this.refresh(oldPath);
+        this.refresh(file.path);
+      }),
+    );
+    await Promise.all(vault.getFiles().map((file) => this.refresh(file.path)));
+    await this.adoptPluginData();
+  }
+
+  /** 標記檔有變動（git 同步、手動編輯、被刪除）時，改用磁碟上的內容。 */
+  async refresh(path) {
+    const owner = documentPath(path);
+    if (owner === null) return;
+    const read = (this.reads.get(owner) ?? 0) + 1;
+    this.reads.set(owner, read);
+    const file = this.vault.getFileByPath(path);
+    // 讀到一半檔案被刪除時當成沒有檔案，刪除事件會再來一次。
+    const text = file ? await this.vault.read(file).catch(() => null) : null;
+    if (this.reads.get(owner) !== read || text === this.diskText(owner)) return;
+
+    this.setDiskText(owner, text);
+    this.unsaved.delete(owner);
+    this.unreadable.delete(owner);
+    let highlights = [];
+    try {
+      if (text !== null) highlights = parseHighlights(text);
+    } catch {
+      this.unreadable.add(owner);
+      new Notice(`HTML Reader：讀不懂 ${path}，這篇文章的標記暫時不顯示。檔案修好後會自動恢復。`, 10000);
+    }
+    this.show(owner, highlights);
+  }
+
+  /** 1.0.0 把所有標記存在外掛資料夾的 data.json。搬進各篇文章的標記檔，確定寫入後刪掉它。 */
+  async adoptPluginData() {
+    const legacy = await this.plugin.loadData();
+    const entries = Object.entries(legacy?.highlights ?? {});
+    const isValid = legacy?.version === 1 && entries.every(([, list]) => Array.isArray(list) && list.every(isHighlight));
+    if (!isValid || entries.some(([path]) => this.unreadable.has(path))) return;
+    for (const [path, highlights] of entries) {
+      const known = new Set(this.list(path).map((highlight) => highlight.id));
+      this.add(path, ...highlights.filter((highlight) => !known.has(highlight.id)));
+    }
+    await this.save();
+    if (this.unsaved.size === 0) await this.vault.adapter.remove(`${this.plugin.manifest.dir}/data.json`);
+  }
+
+  diskText(path) {
+    return this.onDisk.get(path) ?? null;
+  }
+
+  setDiskText(path, text) {
+    if (text === null) this.onDisk.delete(path);
+    else this.onDisk.set(path, text);
   }
 
   /** 立刻寫入還沒存檔的變更。沒有變更時回傳 undefined。 */
   flush() {
     return this.requestSave.run();
+  }
+
+  /** 把改過的標記寫回各自的標記檔，一次只進行一輪。 */
+  save() {
+    this.saving = this.saving.then(async () => {
+      const paths = [...this.unsaved];
+      this.unsaved.clear();
+      // 改檔名是「舊路徑清空、新路徑寫入」。先寫入再刪除，中途失敗時舊的標記檔還在。
+      const hasHighlights = (path) => this.list(path).length > 0;
+      for (const path of [...paths.filter(hasHighlights), ...paths.filter((path) => !hasHighlights(path))]) {
+        await this.write(path);
+      }
+    });
+    return this.saving;
+  }
+
+  /** 沒有標記的文章不留標記檔。 */
+  async write(path) {
+    const highlights = this.list(path);
+    const text = highlights.length > 0 ? serializeHighlights(highlights) : null;
+    const previous = this.diskText(path);
+    if (text === previous) return;
+    // 寫入前就記下內容，寫入引發的檔案事件才認得出是自己造成的。
+    this.setDiskText(path, text);
+    try {
+      const file = this.vault.getFileByPath(sidecarPath(path));
+      if (text === null) await (file && this.vault.delete(file));
+      else if (file) await this.vault.modify(file, text);
+      else await this.vault.create(sidecarPath(path), text);
+    } catch (error) {
+      this.setDiskText(path, previous);
+      this.unsaved.add(path);
+      console.error(error);
+      new Notice(`HTML Reader：${sidecarPath(path)} 寫入失敗，這篇文章的標記還沒存檔。`, 10000);
+    }
   }
 
   /** @returns {Highlight[]} */
@@ -400,9 +516,18 @@ class HighlightStore extends Events {
   }
 
   replace(path, highlights) {
+    if (this.unreadable.has(path)) {
+      new Notice(`HTML Reader：讀不懂 ${sidecarPath(path)}，修好之前不能修改這篇文章的標記。`, 10000);
+      return;
+    }
+    this.show(path, highlights);
+    this.unsaved.add(path);
+    this.requestSave();
+  }
+
+  show(path, highlights) {
     if (highlights.length > 0) this.byPath[path] = highlights;
     else delete this.byPath[path];
-    this.requestSave();
     this.trigger('change', path);
   }
 }
@@ -442,12 +567,13 @@ class ReadingPositions {
 /* ---------- 外掛 ---------- */
 
 module.exports = class HtmlReaderPlugin extends Plugin {
-  async onload() {
+  onload() {
     this.highlights = new HighlightStore(this);
     this.positions = new ReadingPositions(this.app);
     /** @type {Set<HtmlEmbed>} */
     this.embeds = new Set();
-    await this.highlights.load();
+    // 外掛比 vault 的檔案清單早載入，版面準備好之後才找得到標記檔。
+    this.app.workspace.onLayoutReady(() => this.highlights.load());
 
     this.registerView(VIEW_TYPE, (leaf) => new HtmlView(leaf, this));
     this.registerExtensions(EXTENSIONS, VIEW_TYPE);
@@ -480,15 +606,10 @@ module.exports = class HtmlReaderPlugin extends Plugin {
   }
 
   onunload() {
-    // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的 data.json。
+    // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的標記檔。
     for (const embed of [...this.embeds]) embed.unload();
     this.positions.flush();
     this.highlights.flush();
-  }
-
-  /** git 同步等外部程式改了 data.json 時由 Obsidian 呼叫。 */
-  async onExternalSettingsChange() {
-    await this.highlights.load();
   }
 
   addFrameCommand(id, name, run) {

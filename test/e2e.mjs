@@ -1,5 +1,5 @@
 /*
- * 在真正的 Obsidian 裡驗證 HTML Reader。
+ * 在真正的 Obsidian 裡驗證 HTML Highlighter。
  *
  * 用法：node test/e2e.mjs [一篇真實文章的路徑]
  *
@@ -68,7 +68,7 @@ slider.addEventListener('input', () => {
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'html-reader-e2e-'));
 const vault = path.join(root, 'vault');
 const profile = path.join(root, 'profile');
-const installedPlugin = path.join(vault, '.obsidian', 'plugins', 'html-reader');
+const installedPlugin = path.join(vault, '.obsidian', 'plugins', 'html-highlighter');
 const vaultFile = (name) => path.join(vault, ...name.split('/'));
 const writeVaultFile = (name, content) => {
   fs.mkdirSync(path.dirname(vaultFile(name)), { recursive: true });
@@ -406,7 +406,7 @@ async function runChecks() {
   await check('1. 載入外掛沒有錯誤，HTML 用 html-reader 開啟、填滿分頁、執行文章的程式', async () => {
     await page.run(async () => {
       await app.plugins.setEnable(true);
-      await app.plugins.enablePluginAndSave('html-reader');
+      await app.plugins.enablePluginAndSave('html-highlighter');
     });
     await open('article.html');
     const state = await page.run(() => {
@@ -484,8 +484,8 @@ async function runChecks() {
     assert.equal(await page.run((s) => t.centerOf(s), dot('yellow')), null, '標記後應該收起工具列');
 
     await page.run(async () => {
-      await app.plugins.disablePlugin('html-reader');
-      await app.plugins.enablePlugin('html-reader');
+      await app.plugins.disablePlugin('html-highlighter');
+      await app.plugins.enablePlugin('html-highlighter');
     });
     await open('mark.html');
     await waitForPainted('yellow', [PASSAGE]);
@@ -540,7 +540,7 @@ async function runChecks() {
 
     writeVaultFile('edit.html', fixture());
     await waitForPainted('green', [PASSAGE]);
-    await page.run(() => app.commands.executeCommandById('html-reader:show-highlights'));
+    await page.run(() => app.commands.executeCommandById('html-highlighter:show-highlights'));
     await waitFor('標記清單', () => page.run(() => document.querySelector('.prompt .suggestion-item')?.innerText));
     await page.press('Enter');
     const isCentered = () =>
@@ -652,7 +652,7 @@ async function runChecks() {
     await page.run(() => app.workspace.getLeaf('split').openFile(app.vault.getFileByPath('find.html')));
     await waitForArticle(1);
     await clickOn('#intro', 0);
-    await page.run(() => app.commands.executeCommandById('html-reader:find'));
+    await page.run(() => app.commands.executeCommandById('html-highlighter:find'));
     await waitForPoint('.html-reader-find input');
     const isInClickedTab = await page.run(() => t.frame(0).parentElement.contains(document.activeElement));
     assert.ok(isInClickedTab, '分割畫面時，尋找應該作用在剛點過的文章');
@@ -733,15 +733,15 @@ async function runChecks() {
     await waitForSettings('fullWidth 是 false', (settings) => settings.fullWidth === false);
     await waitForData('標記沒有被設定蓋掉', (all) => all['wide.html']?.length === 1);
 
-    await page.run(() => app.commands.executeCommandById('html-reader:toggle-full-width'));
+    await page.run(() => app.commands.executeCommandById('html-highlighter:toggle-full-width'));
     await waitFor('開啟全寬', async () => (await layout()).maxWidth === 'none');
     await waitForSettings('fullWidth 是 true', (settings) => settings.fullWidth === true);
 
     // 舊版的 data.json 沒有 settings，要照樣載入、預設全寬。
     const dataFile = path.join(installedPlugin, 'data.json');
-    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    await page.run(() => app.plugins.disablePlugin('html-highlighter'));
     fs.writeFileSync(dataFile, JSON.stringify({ version: 1, highlights: {} }));
-    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await page.run(() => app.plugins.enablePlugin('html-highlighter'));
     await open('wide.html');
     assert.equal((await layout()).maxWidth, 'none', '舊版 data.json 應該預設全寬');
   });
@@ -761,7 +761,7 @@ async function runChecks() {
 
     await page.run(() => t.frame().contentDocument.querySelector('#s-20').scrollIntoView({ behavior: 'instant' }));
     await sleep(100);
-    await page.run(() => app.plugins.plugins['html-reader'].updateSettings({ htmlFontSize: 20, markdownFontSize: 18 }));
+    await page.run(() => app.plugins.plugins['html-highlighter'].updateSettings({ htmlFontSize: 20, markdownFontSize: 18 }));
     await waitFor('字型大小改變', async () => (await sizes()).html === '20px');
     assert.equal((await sizes()).markdown, '18px');
     const top = await page.run(() => t.topOf('#s-20'));
@@ -769,10 +769,10 @@ async function runChecks() {
     await waitForSettings('字型大小已儲存', (s) => s.htmlFontSize === 20 && s.markdownFontSize === 18);
 
     // 超出範圍或格式不對的值用預設值。停用外掛時 Markdown 要回到 Obsidian 自己的大小。
-    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    await page.run(() => app.plugins.disablePlugin('html-highlighter'));
     assert.equal(await page.run(() => document.getElementById('html-reader-markdown-font-size')), null);
     fs.writeFileSync(dataFile, JSON.stringify({ version: 1, highlights: {}, settings: { htmlFontSize: 500, markdownFontSize: '18' } }));
-    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await page.run(() => app.plugins.enablePlugin('html-highlighter'));
     await open('wide.html');
     assert.deepEqual(await sizes(), { html: '12px', markdown: '12px' });
   });
@@ -808,7 +808,7 @@ async function runChecks() {
     await waitFor('標記檔被刪除後不塗色', async () => (await page.run(() => t.paintedCount())) === 0);
     await sleep(SAVE_WAIT_MS);
     assert.ok(!fs.existsSync(sidecar), '被刪除的標記檔不該被寫回來');
-    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    await page.run(() => app.plugins.disablePlugin('html-highlighter'));
   });
 
   await check('15. 第一次啟用時沿用 HTML Scroll Memory 記下的閱讀位置', async () => {
@@ -816,14 +816,14 @@ async function runChecks() {
       app.saveLocalStorage('html-reader-positions', null);
       app.saveLocalStorage('html-scroll-memory', { 'article.html': { top: 600, height: 0, block: -1, ratio: 0, gap: 0 } });
     });
-    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await page.run(() => app.plugins.enablePlugin('html-highlighter'));
     await open('article.html');
     await waitFor('回到舊外掛記下的位置', async () => Math.abs((await page.run(() => t.scrollTop())) - 600) <= 2);
-    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    await page.run(() => app.plugins.disablePlugin('html-highlighter'));
   });
 
   await check('16. 標記後立刻關閉 Obsidian，標記仍然存檔', async () => {
-    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await page.run(() => app.plugins.enablePlugin('html-highlighter'));
     await open('mark.html');
     await highlight('#passage', 'pink');
     await page.run(() => {

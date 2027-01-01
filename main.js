@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * HTML Reader
+ * HTML Highlighter
  *
  * 用 iframe 顯示 vault 裡的 .html 檔案，並在同一個 iframe 上提供三件事：
  * 檢視與嵌入、記住閱讀位置、螢光筆標記。
@@ -395,7 +395,7 @@ function serializeHighlights(highlights) {
 function parseHighlights(text) {
   const data = JSON.parse(text);
   const isValid = data?.version === 1 && Array.isArray(data.highlights) && data.highlights.every(isHighlight);
-  if (!isValid) throw new Error('不是 HTML Reader 的標記檔');
+  if (!isValid) throw new Error('不是 HTML Highlighter 的標記檔');
   return data.highlights.sort((a, b) => a.start - b.start);
 }
 
@@ -476,12 +476,12 @@ class HighlightStore extends Events {
       if (text !== null) highlights = parseHighlights(text);
     } catch {
       this.unreadable.add(owner);
-      new Notice(`HTML Reader：讀不懂 ${path}，這篇文章的標記暫時不顯示。檔案修好後會自動恢復。`, 10000);
+      new Notice(`HTML Highlighter：讀不懂 ${path}，這篇文章的標記暫時不顯示。檔案修好後會自動恢復。`, 10000);
     }
     this.show(owner, highlights);
   }
 
-  /** 1.0.0 把所有標記存在外掛資料夾的 data.json。搬進各篇文章的標記檔，確定寫入後從 data.json 拿掉。 */
+  /** 最早的版本把所有標記存在外掛資料夾的 data.json。搬進各篇文章的標記檔，確定寫入後從 data.json 拿掉。 */
   async adoptPluginData() {
     const legacy = await this.plugin.loadData();
     const entries = Object.entries(legacy?.highlights ?? {});
@@ -541,7 +541,7 @@ class HighlightStore extends Events {
       this.setDiskText(path, previous);
       this.unsaved.add(path);
       console.error(error);
-      new Notice(`HTML Reader：${sidecarPath(path)} 寫入失敗，這篇文章的標記還沒存檔。`, 10000);
+      new Notice(`HTML Highlighter：${sidecarPath(path)} 寫入失敗，這篇文章的標記還沒存檔。`, 10000);
     }
   }
 
@@ -571,7 +571,7 @@ class HighlightStore extends Events {
 
   replace(path, highlights) {
     if (this.unreadable.has(path)) {
-      new Notice(`HTML Reader：讀不懂 ${sidecarPath(path)}，修好之前不能修改這篇文章的標記。`, 10000);
+      new Notice(`HTML Highlighter：讀不懂 ${sidecarPath(path)}，修好之前不能修改這篇文章的標記。`, 10000);
       return;
     }
     this.show(path, highlights);

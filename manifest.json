@@ -1,9 +1,10 @@
 {
-  "id": "html-reader",
-  "name": "HTML Reader",
-  "version": "1.2.0",
+  "id": "html-highlighter",
+  "name": "HTML Highlighter",
+  "version": "0.2.1",
   "minAppVersion": "1.16.2",
-  "description": "閱讀 vault 裡的 HTML 檔案：用分頁開啟或嵌入筆記、記住讀到哪裡、用螢光筆標記重點。",
-  "author": "local",
+  "description": "Read HTML files in your vault: open them in a tab or embed them in notes, remember your reading position, and highlight text.",
+  "author": "PHChenGit",
+  "authorUrl": "https://github.com/PHChenGit",
   "isDesktopOnly": false
 }

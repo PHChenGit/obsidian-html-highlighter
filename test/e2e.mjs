@@ -28,6 +28,8 @@ const PASSAGE = '四元數用四個數字表示旋轉，the unit quaternion neve
 const REWRAPPED_PASSAGE = PASSAGE.replace('unit quaternion', 'unit\n      quaternion').replace('gimbal lock', 'gimbal\n lock');
 const FIND_WORD = 'Pineapple';
 const FIND_COUNT = 7;
+// 比外掛延後存檔的時間長，用來確認「沒有寫入」。
+const SAVE_WAIT_MS = 800;
 
 function fixture({ intro = '開頭的段落。', passage = PASSAGE, css = '' } = {}) {
   const sections = Array.from({ length: 40 }, (_, i) => {
@@ -105,13 +107,28 @@ function buildVault() {
   if (newest) fs.copyFileSync(path.join(OBSIDIAN_DATA, newest), path.join(profile, newest));
 }
 
-/** data.json 目前的內容。外掛延後存檔，所以要等到符合條件為止。 */
+const SIDECAR_SUFFIX = '.highlights.json';
+
+/** vault 裡所有標記檔的內容：文章路徑 -> 標記。外掛延後存檔，所以要等到符合條件為止。 */
 async function waitForData(description, predicate) {
-  const file = path.join(installedPlugin, 'data.json');
-  return waitFor(`data.json：${description}`, () => {
-    if (!fs.existsSync(file)) return null;
-    const { highlights } = JSON.parse(fs.readFileSync(file, 'utf8') || '{"highlights":{}}');
-    return predicate(highlights) ? highlights : null;
+  return waitFor(`標記檔：${description}`, () => {
+    let all;
+    try {
+      const sidecars = fs
+        .readdirSync(vault, { recursive: true })
+        .map((name) => name.replaceAll('\\', '/'))
+        .filter((name) => name.endsWith(SIDECAR_SUFFIX) && !name.startsWith('.obsidian/'));
+      all = Object.fromEntries(
+        sidecars.map((name) => [
+          name.slice(0, -SIDECAR_SUFFIX.length),
+          JSON.parse(fs.readFileSync(vaultFile(name), 'utf8')).highlights,
+        ]),
+      );
+    } catch {
+      // 檔案寫到一半，或剛好被刪除
+      return null;
+    }
+    return predicate(all) ? all : null;
   });
 }
 
@@ -341,7 +358,20 @@ const waitForArticle = (n = 0) =>
 const waitForPoint = (selector, n) =>
   waitFor(`${selector} 顯示`, () => page.run((selector, n) => t.centerOf(selector, n), selector, n));
 
-const clickOn = async (selector, n) => page.click(await waitForPoint(selector, n));
+async function clickOn(selector, n) {
+  let point = await waitForPoint(selector, n);
+  if (n !== undefined) {
+    // centerOf 會捲動文章，回復閱讀位置也會，而捲動事件會收起工具列。等位置不再變動才點。
+    await waitFor(`${selector} 停止捲動`, async () => {
+      await page.run(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const next = await page.run((selector, n) => t.centerOf(selector, n), selector, n);
+      const isStill = next.x === point.x && next.y === point.y;
+      point = next;
+      return isStill;
+    });
+  }
+  await page.click(point);
+}
 
 const dot = (color) => `.html-reader-toolbar .html-reader-dot[data-color="${color}"]`;
 
@@ -655,12 +685,12 @@ async function runChecks() {
     await page.run(() => app.fileManager.renameFile(app.vault.getFileByPath('folder/rename.html'), 'folder/renamed.html'));
     let all = await waitForData('新檔名', (all) => all['folder/renamed.html']);
     assert.deepEqual(all['folder/renamed.html'], before);
-    assert.ok(!('folder/rename.html' in all));
+    assert.ok(!('folder/rename.html' in all), '舊檔名的標記檔應該刪除');
 
     await page.run(() => app.fileManager.renameFile(app.vault.getFolderByPath('folder'), 'moved'));
     all = await waitForData('新資料夾名稱', (all) => all['moved/renamed.html']);
     assert.deepEqual(all['moved/renamed.html'], before);
-    assert.ok(!('folder/renamed.html' in all));
+    assert.ok(!('folder/renamed.html' in all), '舊資料夾不該留下標記檔');
     assert.deepEqual(await painted('yellow'), [PASSAGE], '開著的分頁應該還看得到標記');
   });
 
@@ -728,18 +758,26 @@ async function runChecks() {
     await highlight('#passage', 'yellow');
     await waitForPainted('yellow', [PASSAGE]);
     await waitForData('有黃色標記', (all) => all['mark.html']?.[0].color === 'yellow');
-    fs.writeFileSync(dataFile, fs.readFileSync(dataFile, 'utf8').replaceAll('"yellow"', '"blue"'));
+    const saved = fs.readFileSync(sidecar, 'utf8');
+    assert.equal(saved.split('\n').filter((line) => line.includes('"id"')).length, 1, '一筆標記應該佔一行');
+    fs.writeFileSync(sidecar, saved.replaceAll('"yellow"', '"blue"'));
     await waitForPainted('blue', [PASSAGE]);
 
+    const broken = `<<<<<<< HEAD\n${saved}=======\n${saved}>>>>>>> theirs\n`;
+    fs.writeFileSync(sidecar, broken);
+    await waitFor('標記檔損壞時不塗色', async () => (await page.run(() => t.paintedCount())) === 0);
+    await highlight('#inline', 'green');
+    await sleep(SAVE_WAIT_MS);
+    assert.equal(fs.readFileSync(sidecar, 'utf8'), broken, '損壞的標記檔不該被覆蓋');
+    assert.deepEqual(await painted('green'), [], '標記檔損壞時不該新增標記');
+
+    fs.writeFileSync(sidecar, saved);
+    await waitForPainted('yellow', [PASSAGE]);
+    fs.rmSync(sidecar);
+    await waitFor('標記檔被刪除後不塗色', async () => (await page.run(() => t.paintedCount())) === 0);
+    await sleep(SAVE_WAIT_MS);
+    assert.ok(!fs.existsSync(sidecar), '被刪除的標記檔不該被寫回來');
     await page.run(() => app.plugins.disablePlugin('html-reader'));
-    const broken = '{ "version": 1, "highlights": { "mark.html": [ <<<<<<< HEAD';
-    fs.writeFileSync(dataFile, broken);
-    await page.run(() => app.plugins.enablePlugin('html-reader'));
-    await sleep(500);
-    assert.equal(fs.readFileSync(dataFile, 'utf8'), broken);
-    assert.equal(await page.run(() => app.viewRegistry.isExtensionRegistered('html')), false, '外掛應該停止載入');
-    await page.run(() => app.plugins.disablePlugin('html-reader'));
-    fs.rmSync(dataFile);
   });
 
   await check('15. 第一次啟用時沿用 HTML Scroll Memory 記下的閱讀位置', async () => {

@@ -28,6 +28,7 @@ const {
   FileView,
   FuzzySuggestModal,
   Keymap,
+  Notice,
   Plugin,
   PluginSettingTab,
   Scope,
@@ -50,6 +51,7 @@ const CLICK_TOLERANCE_PX = 4;
 
 const POSITIONS_KEY = 'html-reader-positions';
 const LEGACY_POSITIONS_KEY = 'html-scroll-memory';
+const SIDECAR_SUFFIX = '.highlights.json';
 const BLOCK_SELECTOR = 'h1, h2, h3, h4, h5, h6, p, pre, table, figure';
 
 const SAVE_DELAY_MS = 300;
@@ -357,6 +359,16 @@ function resolveVaultFile(app, sourceFile, url) {
 
 /* ---------- 儲存 ---------- */
 
+/** 標記檔放在文章旁邊：`文章.html` 的標記存在 `文章.html.highlights.json`。 */
+const sidecarPath = (path) => path + SIDECAR_SUFFIX;
+
+/** 標記檔所屬的文章路徑。不是標記檔時回傳 null。 */
+function documentPath(path) {
+  if (!path.endsWith(SIDECAR_SUFFIX)) return null;
+  const owner = path.slice(0, -SIDECAR_SUFFIX.length);
+  return EXTENSIONS.some((extension) => owner.toLowerCase().endsWith(`.${extension}`)) ? owner : null;
+}
+
 function isHighlight(value) {
   return (
     COLORS.includes(value?.color) &&
@@ -366,16 +378,10 @@ function isHighlight(value) {
   );
 }
 
-/** @returns {Record<string, Highlight[]>} */
-function parseHighlightData(data) {
-  // 檔案不存在時 loadData() 給 null；內容不是合法 JSON 時給 undefined，要當成錯誤。
-  if (data === null) return {};
-  const isValid =
-    data?.version === 1 &&
-    Object.values(data.highlights ?? { missing: null }).every((list) => Array.isArray(list) && list.every(isHighlight));
-  // 當成空的繼續執行，下次儲存就會蓋掉原本的標記，所以直接停止載入。
-  if (!isValid) throw new Error('HTML Reader：data.json 的格式不正確。為了保留裡面的標記，外掛停止載入。');
-  return data.highlights;
+/** 一筆標記一行，git 的差異與合併就以一筆標記為單位。 */
+function serializeHighlights(highlights) {
+  const lines = highlights.map((highlight) => `    ${JSON.stringify(highlight)}`);
+  return `{\n  "version": 1,\n  "highlights": [\n${lines.join(',\n')}\n  ]\n}\n`;
 }
 
 /**
@@ -430,9 +436,18 @@ class HighlightStore extends Events {
   }
 
   replace(path, highlights) {
+    if (this.unreadable.has(path)) {
+      new Notice(`HTML Reader：讀不懂 ${sidecarPath(path)}，修好之前不能修改這篇文章的標記。`, 10000);
+      return;
+    }
+    this.show(path, highlights);
+    this.unsaved.add(path);
+    this.requestSave();
+  }
+
+  show(path, highlights) {
     if (highlights.length > 0) this.byPath[path] = highlights;
     else delete this.byPath[path];
-    this.requestSave();
     this.trigger('change', path);
   }
 }
@@ -524,7 +539,7 @@ module.exports = class HtmlReaderPlugin extends Plugin {
   }
 
   onunload() {
-    // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的 data.json。
+    // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的標記檔。
     for (const embed of [...this.embeds]) embed.unload();
     this.positions.flush();
     this.requestSaveData.run();

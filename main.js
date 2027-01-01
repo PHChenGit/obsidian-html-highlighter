@@ -12,6 +12,7 @@
  *         └ DocumentSession：iframe 目前那份文件，每次載入都整個換新
  *             ├ Highlighter、Toolbar：標記
  *             ├ FindBar：尋找
+ *             ├ WideLayout：全寬
  *             └ ScrollKeeper：閱讀位置
  *
  * 依賴的 Obsidian 內部行為（不在公開 API 裡，Obsidian 更新後如果失效，先檢查這裡）：
@@ -28,7 +29,9 @@ const {
   FuzzySuggestModal,
   Keymap,
   Plugin,
+  PluginSettingTab,
   Scope,
+  Setting,
   debounce,
   setIcon,
   stripHeading,
@@ -54,6 +57,30 @@ const RELOAD_DELAY_MS = 300;
 const REPAINT_DELAY_MS = 100;
 const SELECTION_DELAY_MS = 150;
 const FLASH_MS = 1200;
+const RESIZE_DELAY_MS = 200;
+
+const DEFAULT_SETTINGS = { fullWidth: true };
+
+// 至少這個比例的內文段落都在某個元素裡面，它才算是內文的容器。
+const MIN_CONTAINER_SHARE = 0.3;
+// 這些元素裡面不會有內文區塊，掃描時整個跳過。
+const OPAQUE_ELEMENTS = new Set(['math', 'svg', 'pre', 'script', 'style', 'template', 'noscript', 'canvas', 'video', 'iframe', 'select', 'textarea']);
+// 包著這些元素的區塊多半是圖片或圖表，寬度是刻意設定的。
+const MEDIA_SELECTOR = 'img, svg, canvas, video, iframe, picture, object, embed';
+const FLOW_DISPLAYS = ['block', 'flow-root', 'list-item'];
+const BLOCK_DISPLAYS = [...FLOW_DISPLAYS, 'flex', 'grid', 'table'];
+const WIDE_ATTR = 'data-hr-wide';
+const WIDE_PAD_VAR = '--hr-wide-pad';
+
+// 拿掉文章自己設定的寬度上限。最外層的容器保留左右留白，字才不會貼著邊，原本的留白比較大就用原本的。
+const WIDE_CSS = `
+[${WIDE_ATTR}] { max-width: none !important; }
+[${WIDE_ATTR}~="fixed"] { width: auto !important; }
+[${WIDE_ATTR}~="outer"] {
+  box-sizing: border-box !important;
+  padding-inline: max(var(${WIDE_PAD_VAR}, 0px), clamp(16px, 3vw, 48px)) !important;
+}
+`;
 
 // 半透明，疊在淺色和深色的文章上都看得到字。黃色特別亮，深色主題要調淡，次要文字才有足夠的對比。
 const FRAME_CSS = `
@@ -351,28 +378,31 @@ function parseHighlightData(data) {
   return data.highlights;
 }
 
-/** 所有檔案的標記，存在外掛資料夾的 data.json。某個檔案的標記改變時發出 change 事件。 */
+/**
+ * 設定不像標記那麼重要，格式不對就用預設值，不停止載入。
+ *
+ * @returns {{ fullWidth: boolean }}
+ */
+function parseSettings(data) {
+  const fullWidth = data?.settings?.fullWidth;
+  return { ...DEFAULT_SETTINGS, ...(typeof fullWidth === 'boolean' && { fullWidth }) };
+}
+
+/** 所有檔案的標記，和設定一起存在外掛資料夾的 data.json。某個檔案的標記改變時發出 change 事件。 */
 class HighlightStore extends Events {
-  constructor(plugin) {
+  /** @param {() => void} requestSave */
+  constructor(requestSave) {
     super();
-    this.plugin = plugin;
+    this.requestSave = requestSave;
     /** @type {Record<string, Highlight[]>} 檔案路徑 -> 依 start 排序的標記 */
     this.byPath = {};
-    this.requestSave = debounce(
-      () => plugin.saveData({ version: 1, highlights: this.byPath }),
-      SAVE_DELAY_MS,
-    );
   }
 
-  async load() {
+  /** @param {Record<string, Highlight[]>} byPath */
+  load(byPath) {
     const previousPaths = Object.keys(this.byPath);
-    this.byPath = parseHighlightData(await this.plugin.loadData());
+    this.byPath = byPath;
     for (const path of new Set([...previousPaths, ...Object.keys(this.byPath)])) this.trigger('change', path);
-  }
-
-  /** 立刻寫入還沒存檔的變更。沒有變更時回傳 undefined。 */
-  flush() {
-    return this.requestSave.run();
   }
 
   /** @returns {Highlight[]} */
@@ -443,11 +473,19 @@ class ReadingPositions {
 
 module.exports = class HtmlReaderPlugin extends Plugin {
   async onload() {
-    this.highlights = new HighlightStore(this);
+    this.settings = { ...DEFAULT_SETTINGS };
+    // 標記和設定存在同一個檔案，每次都整份寫入，才不會互相蓋掉。
+    this.requestSaveData = debounce(
+      () => this.saveData({ version: 1, highlights: this.highlights.byPath, settings: this.settings }),
+      SAVE_DELAY_MS,
+    );
+    this.highlights = new HighlightStore(() => this.requestSaveData());
     this.positions = new ReadingPositions(this.app);
     /** @type {Set<HtmlEmbed>} */
     this.embeds = new Set();
-    await this.highlights.load();
+    /** @type {Set<HtmlFrame>} 分頁和嵌入裡所有的 iframe，設定改變時要更新 */
+    this.frames = new Set();
+    await this.loadStoredData();
 
     this.registerView(VIEW_TYPE, (leaf) => new HtmlView(leaf, this));
     this.registerExtensions(EXTENSIONS, VIEW_TYPE);
@@ -470,25 +508,53 @@ module.exports = class HtmlReaderPlugin extends Plugin {
       workspace.on('quit', (tasks) => {
         this.positions.flush();
         // 有工作要等，Obsidian 就會先顯示「Saving...」再關閉。沒有東西要存就不要加。
-        const saving = this.highlights.flush();
+        const saving = this.requestSaveData.run();
         if (saving) tasks.addPromise(saving);
       }),
     );
 
     this.addFrameCommand('show-highlights', '顯示 HTML 標記清單', (frame) => frame.showHighlights());
     this.addFrameCommand('find', '在 HTML 中尋找', (frame) => frame.find());
+    this.addCommand({
+      id: 'toggle-full-width',
+      name: '切換 HTML 全寬',
+      callback: () => this.setFullWidth(!this.settings.fullWidth),
+    });
+    this.addSettingTab(new HtmlReaderSettingTab(this));
   }
 
   onunload() {
     // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的 data.json。
     for (const embed of [...this.embeds]) embed.unload();
     this.positions.flush();
-    this.highlights.flush();
+    this.requestSaveData.run();
+  }
+
+  async loadStoredData() {
+    const data = await this.loadData();
+    this.highlights.load(parseHighlightData(data));
+    this.settings = parseSettings(data);
   }
 
   /** git 同步等外部程式改了 data.json 時由 Obsidian 呼叫。 */
   async onExternalSettingsChange() {
-    await this.highlights.load();
+    await this.loadStoredData();
+    this.applySettings();
+  }
+
+  setFullWidth(fullWidth) {
+    if (this.settings.fullWidth === fullWidth) return;
+    this.settings = { ...this.settings, fullWidth };
+    this.requestSaveData();
+    this.applySettings();
+  }
+
+  /** 讓已經開著的分頁和嵌入立刻套用目前的設定，不重新載入文章。 */
+  applySettings() {
+    for (const frame of this.frames) frame.session?.wideLayout.update();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      if (leaf.view instanceof HtmlView) leaf.view.updateFullWidthAction();
+    }
   }
 
   addFrameCommand(id, name, run) {
@@ -504,6 +570,23 @@ module.exports = class HtmlReaderPlugin extends Plugin {
     });
   }
 };
+
+class HtmlReaderSettingTab extends PluginSettingTab {
+  constructor(plugin) {
+    super(plugin.app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    this.containerEl.empty();
+    new Setting(this.containerEl)
+      .setName('全寬')
+      .setDesc('拿掉文章自己設定的寬度上限，讓內文跟著分頁寬度調整，只保留少許左右留白。')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.fullWidth).onChange((value) => this.plugin.setFullWidth(value)),
+      );
+  }
+}
 
 /* ---------- 兩種容器：分頁與筆記內嵌 ---------- */
 
@@ -539,6 +622,18 @@ class HtmlView extends FileView {
       });
     }
     this.addAction('highlighter', '標記清單', () => this.frame?.showHighlights());
+    this.fullWidthAction = this.addAction('move-horizontal', '全寬', () =>
+      this.plugin.setFullWidth(!this.plugin.settings.fullWidth),
+    );
+    this.updateFullWidthAction();
+  }
+
+  updateFullWidthAction() {
+    if (!this.fullWidthAction) return;
+    const { fullWidth } = this.plugin.settings;
+    this.fullWidthAction.toggleClass('is-active', fullWidth);
+    this.fullWidthAction.setAttribute('aria-pressed', String(fullWidth));
+    this.fullWidthAction.setAttribute('aria-label', fullWidth ? '全寬：開啟' : '全寬：關閉');
   }
 
   async onLoadFile(file) {
@@ -636,7 +731,9 @@ class HtmlFrame extends Component {
 
   onload() {
     this.parentEl.append(this.rootEl);
+    this.plugin.frames.add(this);
     this.register(() => {
+      this.plugin.frames.delete(this);
       this.generation++;
       this.rootEl.remove();
     });
@@ -723,6 +820,8 @@ class DocumentSession extends Component {
     this.registerDomEvent(this.doc, 'click', (event) => this.followLink(event));
     this.highlighter = this.addChild(new Highlighter(this));
     this.findBar = this.addChild(new FindBar(this));
+    // 要在 ScrollKeeper 之前：版面寬度決定好了，捲到的位置才會對。
+    this.wideLayout = this.addChild(new WideLayout(this));
     this.scrollKeeper = this.addChild(new ScrollKeeper(this));
   }
 
@@ -748,6 +847,147 @@ class DocumentSession extends Component {
     } else {
       anchor.setAttribute('target', '_blank');
     }
+  }
+}
+
+/* ---------- 全寬 ---------- */
+
+/**
+ * 文章常用 max-width 或固定的 width 把內文限制在畫面中間，有兩層：
+ *   - 容器：從內文段落往上找，很多段落共同的祖先如果有這種限制，就要放寬。
+ *   - 內文區塊：段落、清單、重點框、導覽列這類自己設定 max-width 的區塊（例如 p { max-width: 40em }）。
+ *     裡面有圖片、圖表的，和 flex、grid 裡的項目不動。
+ * 呼叫時 WIDE_CSS 必須是停用的，讀到的才是文章原本的樣式。
+ *
+ * @returns {Map<Element, { kinds: string[], pad: number }>}
+ */
+function findWidthLimiters(doc) {
+  const win = doc.defaultView;
+  const limiters = new Map();
+  if (!doc.body) return limiters;
+
+  const counts = new Map();
+  let total = 0;
+  for (const block of doc.body.querySelectorAll(BLOCK_SELECTOR)) {
+    if (block.textContent.trim() === '') continue;
+    total++;
+    for (let element = block.parentElement; element; element = element.parentElement) {
+      counts.set(element, (counts.get(element) ?? 0) + 1);
+    }
+  }
+  const minCount = Math.max(1, Math.ceil(total * MIN_CONTAINER_SHARE));
+  for (const [element, count] of counts) {
+    if (count < minCount) continue;
+    const kinds = widthLimits(win, element);
+    if (kinds.length > 0) limiters.set(element, { kinds, pad: 0 });
+  }
+
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT, (node) =>
+    OPAQUE_ELEMENTS.has(node.localName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  );
+  while (walker.nextNode()) {
+    const element = walker.currentNode;
+    if (!limiters.has(element) && isLimitedTextBlock(win, element)) limiters.set(element, { kinds: ['max'], pad: 0 });
+  }
+
+  for (const [element, limiter] of limiters) {
+    let isOuter = true;
+    for (let parent = element.parentElement; parent && isOuter; parent = parent.parentElement) {
+      isOuter = !limiters.has(parent);
+    }
+    if (!isOuter) continue;
+    const style = win.getComputedStyle(element);
+    limiter.kinds.push('outer');
+    limiter.pad = Math.max(parseFloat(style.paddingLeft) || 0, parseFloat(style.paddingRight) || 0);
+  }
+  return limiters;
+}
+
+/** 自己設定了 max-width 的內文區塊：一般排版裡的區塊元素，裡面沒有圖片或圖表。 */
+function isLimitedTextBlock(win, element) {
+  const style = win.getComputedStyle(element);
+  if (!style.maxWidth.endsWith('px') || !BLOCK_DISPLAYS.includes(style.display)) return false;
+  if (style.position === 'absolute' || style.position === 'fixed') return false;
+  const parent = element.parentElement;
+  if (!parent || !FLOW_DISPLAYS.includes(win.getComputedStyle(parent).display)) return false;
+  return !element.matches(MEDIA_SELECTOR) && !element.querySelector(MEDIA_SELECTOR) && element.textContent.trim() !== '';
+}
+
+/** @returns {string[]} 'max' 是有 max-width，'fixed' 是比外層窄而且置中，通常是固定的 width */
+function widthLimits(win, element) {
+  const style = win.getComputedStyle(element);
+  if (['inline', 'contents', 'none'].includes(style.display)) return [];
+  const kinds = [];
+  // max-width 的計算值：長度一律換算成 px，百分比維持百分比，沒有設定是 none。
+  if (style.maxWidth.endsWith('px')) kinds.push('max');
+
+  const parent = element.parentElement;
+  if (parent) {
+    const parentStyle = win.getComputedStyle(parent);
+    // 只看一般的區塊排版。flex、grid 裡比較窄的多半是側欄旁的欄位，改了會弄亂版面。
+    const isFlow = FLOW_DISPLAYS.includes(parentStyle.display);
+    const inner = parent.clientWidth - parseFloat(parentStyle.paddingLeft) - parseFloat(parentStyle.paddingRight);
+    const left = parseFloat(style.marginLeft);
+    const isCentered = left > 1 && Math.abs(left - parseFloat(style.marginRight)) <= 1;
+    if (isFlow && isCentered && element.getBoundingClientRect().width < inner - 1) kinds.push('fixed');
+  }
+  return kinds;
+}
+
+class WideLayout extends Component {
+  constructor(session) {
+    super();
+    this.session = session;
+    this.settings = () => session.frame.plugin.settings;
+    /** @type {Element[]} */
+    this.marked = [];
+  }
+
+  onload() {
+    const { doc, win } = this.session;
+    this.styleEl = doc.createElement('style');
+    this.styleEl.textContent = WIDE_CSS;
+    doc.head.append(this.styleEl);
+    this.update();
+
+    // 文章的 media query 可能在視窗變寬時才加上寬度限制，所以要重新判斷。
+    const requestUpdate = debounce(() => this.update(), RESIZE_DELAY_MS, true);
+    this.registerDomEvent(win, 'resize', () => requestUpdate());
+    this.register(() => {
+      requestUpdate.cancel();
+      this.mark(new Map());
+      this.styleEl.remove();
+    });
+  }
+
+  /** 依照目前的設定和視窗大小重新判斷，並留在原本讀到的段落。 */
+  update() {
+    const { doc, iframe } = this.session;
+    const scroller = doc.scrollingElement;
+    const position = iframe.clientHeight > 0 ? readPosition(scroller) : null;
+
+    this.styleEl.disabled = true;
+    const limiters = this.settings().fullWidth ? findWidthLimiters(doc) : new Map();
+    this.mark(limiters);
+    this.styleEl.disabled = limiters.size === 0;
+
+    // 寬度改變後文字重新換行，頁面高度跟著變，applyPosition 會改用段落定位。
+    if (position) applyPosition(scroller, position);
+  }
+
+  /** @param {Map<Element, { kinds: string[], pad: number }>} limiters */
+  mark(limiters) {
+    for (const element of this.marked) {
+      if (limiters.has(element)) continue;
+      element.removeAttribute(WIDE_ATTR);
+      element.style.removeProperty(WIDE_PAD_VAR);
+    }
+    for (const [element, { kinds, pad }] of limiters) {
+      element.setAttribute(WIDE_ATTR, kinds.join(' '));
+      if (kinds.includes('outer')) element.style.setProperty(WIDE_PAD_VAR, `${pad}px`);
+      else element.style.removeProperty(WIDE_PAD_VAR);
+    }
+    this.marked = [...limiters.keys()];
   }
 }
 

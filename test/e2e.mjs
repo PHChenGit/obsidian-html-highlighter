@@ -29,7 +29,7 @@ const REWRAPPED_PASSAGE = PASSAGE.replace('unit quaternion', 'unit\n      quater
 const FIND_WORD = 'Pineapple';
 const FIND_COUNT = 7;
 
-function fixture({ intro = '開頭的段落。', passage = PASSAGE } = {}) {
+function fixture({ intro = '開頭的段落。', passage = PASSAGE, css = '' } = {}) {
   const sections = Array.from({ length: 40 }, (_, i) => {
     const word = i < FIND_COUNT ? (i % 2 ? FIND_WORD : FIND_WORD.toLowerCase()) : 'apple';
     return `<h2 id="s-${i}">第 ${i} 節</h2><p>這是第 ${i} 節的說明 ${word}，${'內容寫得長一點，換行後才有足夠的高度。'.repeat(6)}</p>`;
@@ -40,6 +40,7 @@ function fixture({ intro = '開頭的段落。', passage = PASSAGE } = {}) {
 html { scroll-behavior: smooth }
 body { margin: 0 auto; max-width: 640px; padding: 24px; font: 16px/1.8 sans-serif; background: #fff; color: #111 }
 @media (prefers-color-scheme: dark) { body { background: #111; color: #eee } }
+${css}
 </style></head>
 <body>
 <h1>測試文章</h1>
@@ -80,6 +81,14 @@ function buildVault() {
   for (const name of ['article', 'other', 'mark', 'edit', 'embedded', 'dynamic', 'find', 'links', 'folder/rename']) {
     writeVaultFile(`${name}.html`, fixture());
   }
+  // 段落自己限寬，這種寫法很常見。圖片旁的說明框是刻意設定的寬度，要保留。
+  writeVaultFile(
+    'wide.html',
+    fixture({ css: 'p { max-width: 20em } .figure { max-width: 200px }' }).replace(
+      '<h1>',
+      '<div class="figure"><img alt="圖" width="100" height="50">圖片說明</div><h1>',
+    ),
+  );
   writeVaultFile('note.md', '上面\n\n![[embedded.html|x700]]\n\n下面\n');
   writeVaultFile('sizes.md', '![[other.html|600x300]]\n\n![[other.html]]\n\n![[other.html#s-20|x200]]\n');
   writeVaultFile('long.md', `![[embedded.html|x700]]\n\n${'一段文字\n\n'.repeat(400)}`);
@@ -103,6 +112,16 @@ async function waitForData(description, predicate) {
     if (!fs.existsSync(file)) return null;
     const { highlights } = JSON.parse(fs.readFileSync(file, 'utf8') || '{"highlights":{}}');
     return predicate(highlights) ? highlights : null;
+  });
+}
+
+/** data.json 裡的設定。 */
+async function waitForSettings(description, predicate) {
+  const file = path.join(installedPlugin, 'data.json');
+  return waitFor(`data.json：${description}`, () => {
+    if (!fs.existsSync(file)) return null;
+    const { settings } = JSON.parse(fs.readFileSync(file, 'utf8') || '{}');
+    return predicate(settings ?? {});
   });
 }
 
@@ -314,7 +333,8 @@ const waitForArticle = (n = 0) =>
   waitFor('文章載入', () =>
     page.run((n) => {
       const doc = t.frame(n)?.contentDocument;
-      return doc?.URL === 'about:srcdoc' && doc.readyState === 'complete' && doc.head.lastChild.textContent.includes('::highlight');
+      // 全寬的 <style> 是外掛最後加進去的，看到它就代表功能都掛上去了。
+      return doc?.URL === 'about:srcdoc' && doc.readyState === 'complete' && doc.head.lastChild.textContent.includes('data-hr-wide');
     }, n),
   );
 
@@ -644,13 +664,65 @@ async function runChecks() {
     assert.deepEqual(await painted('yellow'), [PASSAGE], '開著的分頁應該還看得到標記');
   });
 
-  if (articlePath) await check('11. 真實文章：標記一段內文、重新開啟後還在', checkRealArticle);
+  await check('11. 全寬：預設拿掉文章的寬度上限，切換時標記和閱讀位置還在，設定存進 data.json', async () => {
+    await open('wide.html');
+    const layout = () =>
+      page.run(() => {
+        const doc = t.frame().contentDocument;
+        return {
+          maxWidth: doc.defaultView.getComputedStyle(doc.body).maxWidth,
+          body: doc.body.getBoundingClientRect().width,
+          passage: doc.querySelector('#passage').getBoundingClientRect().width,
+          content: doc.body.clientWidth - parseFloat(doc.defaultView.getComputedStyle(doc.body).paddingLeft) * 2,
+          figure: doc.defaultView.getComputedStyle(doc.querySelector('.figure')).maxWidth,
+          view: doc.documentElement.clientWidth,
+          pressed: document.querySelector('.workspace-leaf.mod-active .view-action[aria-pressed]')?.getAttribute('aria-pressed'),
+        };
+      });
+    let state = await layout();
+    assert.equal(state.maxWidth, 'none', `全寬時 body 的 max-width 是 ${state.maxWidth}`);
+    assert.ok(Math.abs(state.body - state.view) <= 1, `全寬時 body 寬 ${state.body}，視窗寬 ${state.view}`);
+    assert.ok(Math.abs(state.passage - state.content) <= 1, `全寬時段落寬 ${state.passage}，內文區寬 ${state.content}`);
+    assert.equal(state.figure, '200px', '有圖片的區塊應該保留原本的寬度');
+    assert.equal(state.pressed, 'true');
 
-  await check('12. 整個過程沒有未處理的錯誤', async () => {
+    await highlight('#passage', 'yellow');
+    await waitForPainted('yellow', [PASSAGE]);
+    await page.run(() => t.frame().contentDocument.querySelector('#s-20').scrollIntoView({ behavior: 'instant' }));
+    await sleep(100);
+
+    await clickOn('.workspace-leaf.mod-active .view-action[aria-pressed]');
+    await waitFor('關閉全寬', async () => (await layout()).maxWidth === '640px');
+    state = await layout();
+    assert.ok(state.body <= 640 + 48 + 1, `關閉全寬後 body 寬 ${state.body}`);
+    assert.ok(state.passage <= 20 * 16 + 1, `關閉全寬後段落寬 ${state.passage}`);
+    assert.equal(state.pressed, 'false');
+    const top = await page.run(() => t.topOf('#s-20'));
+    assert.ok(Math.abs(top) <= 2, `切換後第 20 節應該還在視窗頂端，實際在 ${top}`);
+    assert.deepEqual(await painted('yellow'), [PASSAGE]);
+    await waitForSettings('fullWidth 是 false', (settings) => settings.fullWidth === false);
+    await waitForData('標記沒有被設定蓋掉', (all) => all['wide.html']?.length === 1);
+
+    await page.run(() => app.commands.executeCommandById('html-reader:toggle-full-width'));
+    await waitFor('開啟全寬', async () => (await layout()).maxWidth === 'none');
+    await waitForSettings('fullWidth 是 true', (settings) => settings.fullWidth === true);
+
+    // 舊版的 data.json 沒有 settings，要照樣載入、預設全寬。
+    const dataFile = path.join(installedPlugin, 'data.json');
+    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    fs.writeFileSync(dataFile, JSON.stringify({ version: 1, highlights: {} }));
+    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await open('wide.html');
+    assert.equal((await layout()).maxWidth, 'none', '舊版 data.json 應該預設全寬');
+  });
+
+  if (articlePath) await check('12. 真實文章：標記一段內文、重新開啟後還在', checkRealArticle);
+
+  await check('13. 整個過程沒有未處理的錯誤', async () => {
     assert.deepEqual(page.errors, []);
   });
 
-  await check('13. data.json 被外部程式改寫時立刻更新畫面；內容損壞時停止載入，不覆蓋檔案', async () => {
+  await check('14. data.json 被外部程式改寫時立刻更新畫面；內容損壞時停止載入，不覆蓋檔案', async () => {
     const dataFile = path.join(installedPlugin, 'data.json');
     await open('mark.html');
     await highlight('#passage', 'yellow');
@@ -670,7 +742,7 @@ async function runChecks() {
     fs.rmSync(dataFile);
   });
 
-  await check('14. 第一次啟用時沿用 HTML Scroll Memory 記下的閱讀位置', async () => {
+  await check('15. 第一次啟用時沿用 HTML Scroll Memory 記下的閱讀位置', async () => {
     await page.run(() => {
       app.saveLocalStorage('html-reader-positions', null);
       app.saveLocalStorage('html-scroll-memory', { 'article.html': { top: 600, height: 0, block: -1, ratio: 0, gap: 0 } });
@@ -681,7 +753,7 @@ async function runChecks() {
     await page.run(() => app.plugins.disablePlugin('html-reader'));
   });
 
-  await check('15. 標記後立刻關閉 Obsidian，標記仍然存檔', async () => {
+  await check('16. 標記後立刻關閉 Obsidian，標記仍然存檔', async () => {
     await page.run(() => app.plugins.enablePlugin('html-reader'));
     await open('mark.html');
     await highlight('#passage', 'pink');

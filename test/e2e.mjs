@@ -746,6 +746,37 @@ async function runChecks() {
     assert.equal((await layout()).maxWidth, 'none', '舊版 data.json 應該預設全寬');
   });
 
+  await check('11b. 字型大小：預設 12px，改了立刻套用到文章和 Markdown，並存進 data.json', async () => {
+    const dataFile = path.join(installedPlugin, 'data.json');
+    const sizes = () =>
+      page.run(() => {
+        const doc = t.frame().contentDocument;
+        return {
+          html: doc.defaultView.getComputedStyle(doc.body).fontSize,
+          markdown: getComputedStyle(document.body).getPropertyValue('--font-text-size').trim(),
+        };
+      });
+    await open('wide.html');
+    assert.deepEqual(await sizes(), { html: '12px', markdown: '12px' });
+
+    await page.run(() => t.frame().contentDocument.querySelector('#s-20').scrollIntoView({ behavior: 'instant' }));
+    await sleep(100);
+    await page.run(() => app.plugins.plugins['html-reader'].updateSettings({ htmlFontSize: 20, markdownFontSize: 18 }));
+    await waitFor('字型大小改變', async () => (await sizes()).html === '20px');
+    assert.equal((await sizes()).markdown, '18px');
+    const top = await page.run(() => t.topOf('#s-20'));
+    assert.ok(Math.abs(top) <= 2, `改字型大小後第 20 節應該還在視窗頂端，實際在 ${top}`);
+    await waitForSettings('字型大小已儲存', (s) => s.htmlFontSize === 20 && s.markdownFontSize === 18);
+
+    // 超出範圍或格式不對的值用預設值。停用外掛時 Markdown 要回到 Obsidian 自己的大小。
+    await page.run(() => app.plugins.disablePlugin('html-reader'));
+    assert.equal(await page.run(() => document.getElementById('html-reader-markdown-font-size')), null);
+    fs.writeFileSync(dataFile, JSON.stringify({ version: 1, highlights: {}, settings: { htmlFontSize: 500, markdownFontSize: '18' } }));
+    await page.run(() => app.plugins.enablePlugin('html-reader'));
+    await open('wide.html');
+    assert.deepEqual(await sizes(), { html: '12px', markdown: '12px' });
+  });
+
   if (articlePath) await check('12. 真實文章：標記一段內文、重新開啟後還在', checkRealArticle);
 
   await check('13. 整個過程沒有未處理的錯誤', async () => {

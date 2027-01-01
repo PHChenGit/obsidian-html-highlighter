@@ -61,7 +61,11 @@ const SELECTION_DELAY_MS = 150;
 const FLASH_MS = 1200;
 const RESIZE_DELAY_MS = 200;
 
-const DEFAULT_SETTINGS = { fullWidth: true };
+const DEFAULT_SETTINGS = { fullWidth: true, markdownFontSize: 12, htmlFontSize: 12 };
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 32;
+const FONT_SIZE_KEYS = ['markdownFontSize', 'htmlFontSize'];
+const MARKDOWN_FONT_STYLE_ID = 'html-reader-markdown-font-size';
 
 // 至少這個比例的內文段落都在某個元素裡面，它才算是內文的容器。
 const MIN_CONTAINER_SHARE = 0.3;
@@ -73,6 +77,7 @@ const FLOW_DISPLAYS = ['block', 'flow-root', 'list-item'];
 const BLOCK_DISPLAYS = [...FLOW_DISPLAYS, 'flex', 'grid', 'table'];
 const WIDE_ATTR = 'data-hr-wide';
 const WIDE_PAD_VAR = '--hr-wide-pad';
+const FONT_SIZE_VAR = '--hr-font-size';
 
 // 拿掉文章自己設定的寬度上限。最外層的容器保留左右留白，字才不會貼著邊，原本的留白比較大就用原本的。
 const WIDE_CSS = `
@@ -84,8 +89,10 @@ const WIDE_CSS = `
 }
 `;
 
-// 半透明，疊在淺色和深色的文章上都看得到字。黃色特別亮，深色主題要調淡，次要文字才有足夠的對比。
+// 字型大小蓋掉文章在 html 和 body 上的設定。用 em、rem、% 的文字會跟著變，文章自己用 px 寫死的不變。
+// 標記的顏色半透明，疊在淺色和深色的文章上都看得到字。黃色特別亮，深色主題要調淡，次要文字才有足夠的對比。
 const FRAME_CSS = `
+html, body { font-size: var(${FONT_SIZE_VAR}) !important; }
 ::highlight(hr-yellow) { background-color: rgba(255, 205, 0, 0.42); }
 ::highlight(hr-green) { background-color: rgba(60, 200, 90, 0.36); }
 ::highlight(hr-blue) { background-color: rgba(70, 150, 255, 0.36); }
@@ -384,31 +391,158 @@ function serializeHighlights(highlights) {
   return `{\n  "version": 1,\n  "highlights": [\n${lines.join(',\n')}\n  ]\n}\n`;
 }
 
+/** @returns {Highlight[]} 依 start 排序。內容不是標記檔時丟出錯誤。 */
+function parseHighlights(text) {
+  const data = JSON.parse(text);
+  const isValid = data?.version === 1 && Array.isArray(data.highlights) && data.highlights.every(isHighlight);
+  if (!isValid) throw new Error('不是 HTML Reader 的標記檔');
+  return data.highlights.sort((a, b) => a.start - b.start);
+}
+
 /**
  * 設定不像標記那麼重要，格式不對就用預設值，不停止載入。
  *
- * @returns {{ fullWidth: boolean }}
+ * @returns {{ fullWidth: boolean, markdownFontSize: number, htmlFontSize: number }}
  */
 function parseSettings(data) {
-  const fullWidth = data?.settings?.fullWidth;
-  return { ...DEFAULT_SETTINGS, ...(typeof fullWidth === 'boolean' && { fullWidth }) };
+  const stored = data?.settings;
+  const settings = { ...DEFAULT_SETTINGS };
+  if (typeof stored?.fullWidth === 'boolean') settings.fullWidth = stored.fullWidth;
+  for (const key of FONT_SIZE_KEYS) {
+    if (isFontSize(stored?.[key])) settings[key] = stored[key];
+  }
+  return settings;
 }
 
-/** 所有檔案的標記，和設定一起存在外掛資料夾的 data.json。某個檔案的標記改變時發出 change 事件。 */
+function isFontSize(value) {
+  return Number.isInteger(value) && value >= MIN_FONT_SIZE && value <= MAX_FONT_SIZE;
+}
+
+/**
+ * 所有文章的標記。每篇文章的標記存在它旁邊的標記檔，所以由 vault 的 git 追蹤，
+ * 文章被 .gitignore 排除時，標記檔也一起被排除。某篇文章的標記改變時發出 change 事件。
+ */
 class HighlightStore extends Events {
-  /** @param {() => void} requestSave */
-  constructor(requestSave) {
+  constructor(plugin) {
     super();
-    this.requestSave = requestSave;
-    /** @type {Record<string, Highlight[]>} 檔案路徑 -> 依 start 排序的標記 */
+    this.plugin = plugin;
+    this.vault = plugin.app.vault;
+    /** @type {Record<string, Highlight[]>} 文章路徑 -> 依 start 排序的標記 */
     this.byPath = {};
+    /** @type {Map<string, string>} 文章路徑 -> 標記檔在磁碟上的內容。檔案事件的內容和它相同，就是自己寫入造成的。 */
+    this.onDisk = new Map();
+    /** @type {Set<string>} 標記改了、還沒寫入的文章 */
+    this.unsaved = new Set();
+    /** @type {Set<string>} 標記檔讀不懂的文章。修好之前不寫入，否則會蓋掉裡面的標記。 */
+    this.unreadable = new Set();
+    /** @type {Map<string, number>} 文章路徑 -> 最近一次讀取的編號，較早的讀取比較晚回來時捨棄 */
+    this.reads = new Map();
+    this.saving = Promise.resolve();
+    this.requestSave = debounce(() => this.save(), SAVE_DELAY_MS);
   }
 
-  /** @param {Record<string, Highlight[]>} byPath */
-  load(byPath) {
-    const previousPaths = Object.keys(this.byPath);
-    this.byPath = byPath;
-    for (const path of new Set([...previousPaths, ...Object.keys(this.byPath)])) this.trigger('change', path);
+  /** 讀進 vault 裡所有的標記檔，之後跟著檔案的變動更新。vault 的檔案清單準備好之後才能呼叫。 */
+  async load() {
+    const { plugin, vault } = this;
+    for (const name of ['create', 'modify', 'delete']) {
+      plugin.registerEvent(vault.on(name, (file) => this.refresh(file.path)));
+    }
+    plugin.registerEvent(
+      vault.on('rename', (file, oldPath) => {
+        this.refresh(oldPath);
+        this.refresh(file.path);
+      }),
+    );
+    await Promise.all(vault.getFiles().map((file) => this.refresh(file.path)));
+    await this.adoptPluginData();
+  }
+
+  /** 標記檔有變動（git 同步、手動編輯、被刪除）時，改用磁碟上的內容。 */
+  async refresh(path) {
+    const owner = documentPath(path);
+    if (owner === null) return;
+    const read = (this.reads.get(owner) ?? 0) + 1;
+    this.reads.set(owner, read);
+    const file = this.vault.getFileByPath(path);
+    // 讀到一半檔案被刪除時當成沒有檔案，刪除事件會再來一次。
+    const text = file ? await this.vault.read(file).catch(() => null) : null;
+    if (this.reads.get(owner) !== read || text === this.diskText(owner)) return;
+
+    this.setDiskText(owner, text);
+    this.unsaved.delete(owner);
+    this.unreadable.delete(owner);
+    let highlights = [];
+    try {
+      if (text !== null) highlights = parseHighlights(text);
+    } catch {
+      this.unreadable.add(owner);
+      new Notice(`HTML Reader：讀不懂 ${path}，這篇文章的標記暫時不顯示。檔案修好後會自動恢復。`, 10000);
+    }
+    this.show(owner, highlights);
+  }
+
+  /** 1.0.0 把所有標記存在外掛資料夾的 data.json。搬進各篇文章的標記檔，確定寫入後從 data.json 拿掉。 */
+  async adoptPluginData() {
+    const legacy = await this.plugin.loadData();
+    const entries = Object.entries(legacy?.highlights ?? {});
+    const isValid = legacy?.version === 1 && entries.every(([, list]) => Array.isArray(list) && list.every(isHighlight));
+    if (!isValid || entries.length === 0 || entries.some(([path]) => this.unreadable.has(path))) return;
+    for (const [path, highlights] of entries) {
+      const known = new Set(this.list(path).map((highlight) => highlight.id));
+      this.add(path, ...highlights.filter((highlight) => !known.has(highlight.id)));
+    }
+    await this.save();
+    // data.json 還存著設定，所以只拿掉標記，不刪檔案。
+    if (this.unsaved.size === 0) await this.plugin.saveData({ version: 1, settings: this.plugin.settings });
+  }
+
+  diskText(path) {
+    return this.onDisk.get(path) ?? null;
+  }
+
+  setDiskText(path, text) {
+    if (text === null) this.onDisk.delete(path);
+    else this.onDisk.set(path, text);
+  }
+
+  /** 立刻寫入還沒存檔的變更。沒有變更時回傳 undefined。 */
+  flush() {
+    return this.requestSave.run();
+  }
+
+  /** 把改過的標記寫回各自的標記檔，一次只進行一輪。 */
+  save() {
+    this.saving = this.saving.then(async () => {
+      const paths = [...this.unsaved];
+      this.unsaved.clear();
+      // 改檔名是「舊路徑清空、新路徑寫入」。先寫入再刪除，中途失敗時舊的標記檔還在。
+      const hasHighlights = (path) => this.list(path).length > 0;
+      for (const path of [...paths.filter(hasHighlights), ...paths.filter((path) => !hasHighlights(path))]) {
+        await this.write(path);
+      }
+    });
+    return this.saving;
+  }
+
+  /** 沒有標記的文章不留標記檔。 */
+  async write(path) {
+    const highlights = this.list(path);
+    const text = highlights.length > 0 ? serializeHighlights(highlights) : null;
+    const previous = this.diskText(path);
+    if (text === previous) return;
+    // 寫入前就記下內容，寫入引發的檔案事件才認得出是自己造成的。
+    this.setDiskText(path, text);
+    try {
+      const file = this.vault.getFileByPath(sidecarPath(path));
+      if (text === null) await (file && this.vault.delete(file));
+      else if (file) await this.vault.modify(file, text);
+      else await this.vault.create(sidecarPath(path), text);
+    } catch (error) {
+      this.setDiskText(path, previous);
+      this.unsaved.add(path);
+      console.error(error);
+      new Notice(`HTML Reader：${sidecarPath(path)} 寫入失敗，這篇文章的標記還沒存檔。`, 10000);
+    }
   }
 
   /** @returns {Highlight[]} */
@@ -489,18 +623,22 @@ class ReadingPositions {
 module.exports = class HtmlReaderPlugin extends Plugin {
   async onload() {
     this.settings = { ...DEFAULT_SETTINGS };
-    // 標記和設定存在同一個檔案，每次都整份寫入，才不會互相蓋掉。
-    this.requestSaveData = debounce(
-      () => this.saveData({ version: 1, highlights: this.highlights.byPath, settings: this.settings }),
-      SAVE_DELAY_MS,
-    );
-    this.highlights = new HighlightStore(() => this.requestSaveData());
+    // data.json 只存設定，標記存在各篇文章旁邊的標記檔。
+    this.requestSaveData = debounce(() => this.saveData({ version: 1, settings: this.settings }), SAVE_DELAY_MS);
+    this.highlights = new HighlightStore(this);
     this.positions = new ReadingPositions(this.app);
     /** @type {Set<HtmlEmbed>} */
     this.embeds = new Set();
     /** @type {Set<HtmlFrame>} 分頁和嵌入裡所有的 iframe，設定改變時要更新 */
     this.frames = new Set();
     await this.loadStoredData();
+    // 外掛比 vault 的檔案清單早載入，版面準備好之後才找得到標記檔。
+    this.app.workspace.onLayoutReady(() => this.highlights.load());
+
+    this.applyMarkdownFontSize();
+    // 彈出視窗有自己的文件，要另外套用。
+    this.registerEvent(this.app.workspace.on('window-open', () => this.applyMarkdownFontSize()));
+    this.register(() => this.removeMarkdownFontSize());
 
     this.registerView(VIEW_TYPE, (leaf) => new HtmlView(leaf, this));
     this.registerExtensions(EXTENSIONS, VIEW_TYPE);
@@ -523,8 +661,9 @@ module.exports = class HtmlReaderPlugin extends Plugin {
       workspace.on('quit', (tasks) => {
         this.positions.flush();
         // 有工作要等，Obsidian 就會先顯示「Saving...」再關閉。沒有東西要存就不要加。
-        const saving = this.requestSaveData.run();
-        if (saving) tasks.addPromise(saving);
+        for (const saving of [this.highlights.flush(), this.requestSaveData.run()]) {
+          if (saving) tasks.addPromise(saving);
+        }
       }),
     );
 
@@ -542,13 +681,12 @@ module.exports = class HtmlReaderPlugin extends Plugin {
     // 筆記裡的嵌入不屬於外掛的子元件。留著的話，它們會用這份過時的資料蓋掉重新載入後的標記檔。
     for (const embed of [...this.embeds]) embed.unload();
     this.positions.flush();
+    this.highlights.flush();
     this.requestSaveData.run();
   }
 
   async loadStoredData() {
-    const data = await this.loadData();
-    this.highlights.load(parseHighlightData(data));
-    this.settings = parseSettings(data);
+    this.settings = parseSettings(await this.loadData());
   }
 
   /** git 同步等外部程式改了 data.json 時由 Obsidian 呼叫。 */
@@ -558,15 +696,52 @@ module.exports = class HtmlReaderPlugin extends Plugin {
   }
 
   setFullWidth(fullWidth) {
-    if (this.settings.fullWidth === fullWidth) return;
-    this.settings = { ...this.settings, fullWidth };
+    this.updateSettings({ fullWidth });
+  }
+
+  /** @param {Partial<typeof DEFAULT_SETTINGS>} patch */
+  updateSettings(patch) {
+    if (Object.entries(patch).every(([key, value]) => this.settings[key] === value)) return;
+    this.settings = { ...this.settings, ...patch };
     this.requestSaveData();
     this.applySettings();
   }
 
+  /** 主視窗和所有彈出視窗的文件。 */
+  windowDocuments() {
+    const docs = new Set([document]);
+    this.app.workspace.iterateAllLeaves((leaf) => docs.add(leaf.view.containerEl.ownerDocument));
+    return docs;
+  }
+
+  /** Obsidian 把字型大小寫在 body 的行內樣式，要用 !important 才蓋得過。 */
+  applyMarkdownFontSize() {
+    const css = `body { --font-text-size: ${this.settings.markdownFontSize}px !important; }`;
+    let changed = false;
+    for (const doc of this.windowDocuments()) {
+      let styleEl = doc.getElementById(MARKDOWN_FONT_STYLE_ID);
+      if (!styleEl) {
+        styleEl = doc.createElement('style');
+        styleEl.id = MARKDOWN_FONT_STYLE_ID;
+        doc.head.append(styleEl);
+      }
+      if (styleEl.textContent === css) continue;
+      styleEl.textContent = css;
+      changed = true;
+    }
+    // 編輯器要重新量行高。
+    if (changed) this.app.workspace.trigger('css-change');
+  }
+
+  removeMarkdownFontSize() {
+    for (const doc of this.windowDocuments()) doc.getElementById(MARKDOWN_FONT_STYLE_ID)?.remove();
+    this.app.workspace.trigger('css-change');
+  }
+
   /** 讓已經開著的分頁和嵌入立刻套用目前的設定，不重新載入文章。 */
   applySettings() {
-    for (const frame of this.frames) frame.session?.wideLayout.update();
+    this.applyMarkdownFontSize();
+    for (const frame of this.frames) frame.session?.applySettings();
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
       if (leaf.view instanceof HtmlView) leaf.view.updateFullWidthAction();
     }
@@ -599,6 +774,39 @@ class HtmlReaderSettingTab extends PluginSettingTab {
       .setDesc('拿掉文章自己設定的寬度上限，讓內文跟著分頁寬度調整，只保留少許左右留白。')
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.fullWidth).onChange((value) => this.plugin.setFullWidth(value)),
+      );
+    this.addFontSizeSetting(
+      'markdownFontSize',
+      'Markdown 字型大小',
+      '套用到所有 Markdown 筆記，會取代 Obsidian「外觀」裡的字型大小。',
+    );
+    this.addFontSizeSetting(
+      'htmlFontSize',
+      'HTML 字型大小',
+      '文章內文的基準字型大小。文章自己用 px 寫死大小的文字不受影響。',
+    );
+  }
+
+  addFontSizeSetting(key, name, desc) {
+    const fallback = DEFAULT_SETTINGS[key];
+    new Setting(this.containerEl)
+      .setName(name)
+      .setDesc(`${desc}預設 ${fallback}px。`)
+      .addSlider((slider) =>
+        slider
+          .setLimits(MIN_FONT_SIZE, MAX_FONT_SIZE, 1)
+          .setValue(this.plugin.settings[key])
+          .setDynamicTooltip()
+          .onChange((value) => this.plugin.updateSettings({ [key]: value })),
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon('reset')
+          .setTooltip('還原預設值')
+          .onClick(() => {
+            this.plugin.updateSettings({ [key]: fallback });
+            this.display();
+          }),
       );
   }
 }
@@ -828,6 +1036,8 @@ class DocumentSession extends Component {
     const style = this.doc.createElement('style');
     style.textContent = FRAME_CSS;
     this.doc.head.append(style);
+    // 要在 WideLayout 之前：字型大小會影響用 em 設定的寬度。
+    this.applyFontSize();
 
     // 筆記捲遠時，Obsidian 會把 iframe 移出畫面，文件就此失效，等捲回來才重新載入。
     this.registerDomEvent(this.win, 'pagehide', () => this.frame.endSession());
@@ -838,6 +1048,19 @@ class DocumentSession extends Component {
     // 要在 ScrollKeeper 之前：版面寬度決定好了，捲到的位置才會對。
     this.wideLayout = this.addChild(new WideLayout(this));
     this.scrollKeeper = this.addChild(new ScrollKeeper(this));
+  }
+
+  applyFontSize() {
+    this.doc.documentElement.style.setProperty(FONT_SIZE_VAR, `${this.frame.plugin.settings.htmlFontSize}px`);
+  }
+
+  /** 設定改變時套用到這份文件，並留在原本讀到的段落。 */
+  applySettings() {
+    const scroller = this.doc.scrollingElement;
+    const position = this.iframe.clientHeight > 0 ? readPosition(scroller) : null;
+    this.applyFontSize();
+    this.wideLayout.update();
+    if (position) applyPosition(scroller, position);
   }
 
   followLink(event) {
